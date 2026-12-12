@@ -3,34 +3,58 @@ name: Release
 on:
   push:
     tags:
-      - '*'
+      - "*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  check-tag:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check the tag against the app version
+        run: |
+          set -eu
+          cargo_version=$(cargo metadata --no-deps --format-version 1 --manifest-path src-tauri/Cargo.toml | jq -r '.packages[] | select(.name == "sbk-gui") | .version')
+          npm_version=$(jq -r .version package.json)
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "${tag}" != "${cargo_version}" ] || [ "${tag}" != "${npm_version}" ]; then
+            echo "ERROR: tag ${GITHUB_REF_NAME} does not match the app version." >&2
+            echo "src-tauri/Cargo.toml: ${cargo_version}, package.json: ${npm_version}" >&2
+            echo "Bump both versions, or tag the version they carry." >&2
+            exit 1
+          fi
+          echo "Releasing ${GITHUB_REF_NAME} from app version ${cargo_version}"
+
   release:
+    needs: check-tag
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: ubuntu-22.04
-            args: ''
-            rust_targets: ''
+            args: ""
+            rust_targets: ""
           - platform: windows-latest
-            args: ''
-            rust_targets: ''
+            args: ""
+            rust_targets: ""
           - platform: macos-latest
-            args: '--target universal-apple-darwin'
-            rust_targets: 'aarch64-apple-darwin,x86_64-apple-darwin'
+            args: "--target universal-apple-darwin"
+            rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
 
     runs-on: ${{ matrix.platform }}
 
     steps:
-      - uses: actions/checkout@v6
+      - name: Checkout
+        uses: actions/checkout@v7
 
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -40,11 +64,11 @@ jobs:
         with:
           targets: ${{ matrix.rust_targets }}
 
-      - name: Install Linux system deps
+      - name: Install Linux system dependencies
         if: matrix.platform == 'ubuntu-22.04'
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             libappindicator3-dev \
             librsvg2-dev \
@@ -59,57 +83,85 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName:      ${{ github.ref_name }}
-          releaseName:  "SBK Archive Viewer v__VERSION__"
-          releaseBody:  ''
+          tagName: ${{ github.ref_name }}
+          releaseName: "SBK Archive Viewer v__VERSION__"
+          releaseBody: ""
           releaseDraft: false
-          prerelease:   false
-          args:         ${{ matrix.args }}
+          prerelease: false
+          args: ${{ matrix.args }}
 
-      - name: Upload constant-name AppImage
+      - name: Upload the AppImage under a constant name
         if: matrix.platform == 'ubuntu-22.04'
-        run: |
-          APPIMAGE=$(find src-tauri/target/release/bundle/appimage -name "*.AppImage" | head -1)
-          cp "$APPIMAGE" "sbk-gui-x86_64.AppImage"
-          gh release upload "${{ github.ref_name }}" "sbk-gui-x86_64.AppImage" --clobber
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          APPIMAGE=$(find src-tauri/target/release/bundle/appimage -name "*.AppImage" | head -1)
+          if [ -z "${APPIMAGE}" ]; then
+            echo "ERROR: the build produced no AppImage." >&2
+            exit 1
+          fi
+          cp "${APPIMAGE}" "sbk-gui-x86_64.AppImage"
+          gh release upload "${GITHUB_REF_NAME}" "sbk-gui-x86_64.AppImage" --clobber
 
   package-repo:
     needs: release
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
     steps:
-      - name: Checkout package-repo
-        uses: actions/checkout@v6
+      - name: Checkout the package repository
+        uses: actions/checkout@v7
         with:
           repository: ChaoticTrials/package-repo
           token: ${{ secrets.PACKAGE_REPO_TOKEN }}
           path: package-repo
 
-      - name: Install aptly
+      - name: Install the repository tooling
         run: |
           sudo apt-get update
-          sudo apt-get install -y aptly gnupg
+          sudo apt-get install -y --no-install-recommends aptly gnupg
 
-      - name: Import GPG key
+      - name: Import the signing key
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
         run: |
+          set -eu
+          if [ -z "${GPG_PRIVATE_KEY:-}" ]; then
+            echo "ERROR: the GPG_PRIVATE_KEY secret is empty or not set." >&2
+            echo "An unsigned repository is one every user has to override a" >&2
+            echo "security check to use, so this refuses rather than publishing one." >&2
+            exit 1
+          fi
           mkdir -p ~/.gnupg
           chmod 700 ~/.gnupg
+          # Loopback pinentry because there is no terminal to prompt on.
           echo "pinentry-mode loopback" >> ~/.gnupg/gpg.conf
           echo "allow-loopback-pinentry" >> ~/.gnupg/gpg-agent.conf
           gpgconf --kill gpg-agent
-          echo "${{ secrets.GPG_PRIVATE_KEY }}" | gpg --batch --import
+          printf '%s' "${GPG_PRIVATE_KEY}" | gpg --batch --import
 
-      - name: Download .deb from release
-        run: gh release download ${{ github.ref_name }} --repo ${{ github.repository }} --pattern "*.deb" --dir debs
+      - name: Download the package from the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build apt repo with aptly
         run: |
+          set -eu
+          gh release download "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" --pattern '*.deb' --dir debs
+          # A release that somehow carries no package would otherwise publish an
+          # unchanged repository and report success.
+          ls debs/*_amd64.deb >/dev/null ||
+            { echo "ERROR: the release carries no amd64 .deb." >&2; exit 1; }
+          ls -l debs
+
+      - name: Add the package and publish the apt repository
+        env:
+          GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -eu
           mkdir -p package-repo/public
+          # The endpoint name is part of the key aptly stores a published
+          # distribution under in package-repo/.aptly, so it has to stay
+          # `apt-repo` or the existing publication is no longer found.
           cat > ~/.aptly.conf <<EOF
           {
             "rootDir": "${GITHUB_WORKSPACE}/package-repo/.aptly",
@@ -121,26 +173,46 @@ jobs:
             }
           }
           EOF
+
+          # The repository is shared with the organization's other projects, so
+          # it may already exist and already hold packages. Creating it is the
+          # first-run case rather than the normal one.
           aptly repo create -distribution=stable -component=main packages 2>/dev/null || true
           aptly repo add packages debs/*.deb
+
+          # Publishing a distribution that is already published is an update,
+          # not a second publish. Which one applies depends on the state of a
+          # repository this job does not own, so it tries the first and falls
+          # back to the second.
+          #
+          # `-architectures` is recorded when a distribution is first published
+          # and `publish update` cannot change it, so it lists every architecture
+          # the organization's projects ship.
           aptly publish repo \
-            -gpg-key=${{ secrets.GPG_KEY_ID }} \
-            -passphrase="${{ secrets.GPG_PASSPHRASE }}" \
+            -gpg-key="${GPG_KEY_ID}" \
+            -passphrase="${GPG_PASSPHRASE}" \
             -architectures=amd64,arm64 \
             -distribution=stable \
             packages \
             filesystem:apt-repo:deb 2>/dev/null || \
           aptly publish update \
-            -gpg-key=${{ secrets.GPG_KEY_ID }} \
-            -passphrase="${{ secrets.GPG_PASSPHRASE }}" \
+            -gpg-key="${GPG_KEY_ID}" \
+            -passphrase="${GPG_PASSPHRASE}" \
             stable \
             filesystem:apt-repo:deb
 
-      - name: Commit and push updated package-repo
+      - name: Commit the updated repository
         working-directory: package-repo
         run: |
+          set -eu
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add -A
-          git commit -m "Release sbk-gui ${{ github.ref_name }}"
+          # A re-run of the same tag adds a package the repository already has,
+          # which leaves nothing to commit. That is a success, not a failure.
+          if git diff --cached --quiet; then
+            echo "The package repository already carries this release."
+            exit 0
+          fi
+          git commit -m "Release sbk-gui ${GITHUB_REF_NAME}"
           git push
