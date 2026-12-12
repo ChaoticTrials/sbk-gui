@@ -29,8 +29,10 @@ pub fn open_archive(
         .map_err(|e| e.to_string())?;
     let raw_entries = read_index(
         &mut f,
+        header.format_version,
         &*codec,
         header.index_compressed_size,
+        header.index_raw_size,
         header.index_checksum,
     )
     .map_err(|e| e.to_string())?;

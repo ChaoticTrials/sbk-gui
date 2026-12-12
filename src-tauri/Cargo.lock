@@ -3266,9 +3266,9 @@ dependencies = [
 
 [[package]]
 name = "sbk"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "896a0724f5edcdcb7f79253e4072614def0672896f0a6dfa06da04aff76ca00f"
+checksum = "0b2f442f00a33ee38684d0df49302bed6081496b160e6e8d5a4c5c60d404afc4"
 dependencies = [
  "anyhow",
  "clap",
@@ -3278,6 +3278,7 @@ dependencies = [
  "indicatif",
  "lz4_flex",
  "rayon",
+ "serde",
  "serde_json",
  "tar",
  "tempfile",
